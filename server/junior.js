@@ -1019,7 +1019,9 @@ export function juniorRouter({ getBankState, postBanco }) {
       const maxPuntos = Math.max(0, Number(req.body?.puntos_maximos) || 0);
       const resultadoFinal = req.body?.resultado_final !== false;
       const proporcion = maxPuntos > 0 ? Math.min(1, verdes / maxPuntos) : 0;
-      const recompensa = resultadoFinal ? Math.min(recompensaMax, Math.round(recompensaMax * proporcion)) : 0;
+      // Esta ruta no exige sesión y los puntos los declara el cliente: ya no mueve dinero.
+      // Los premios en Pz los abona la app de Placeta Junior a través de PlacetaONE.
+      const recompensa = 0;
       if (recompensa > 0) {
         const esDemo = junior.tutor_dip === TUTOR_DEMO || (junior.dip || '').includes('DEMO');
         const cuentaId = await cuentaOperativaJunior(junior);
@@ -1091,65 +1093,9 @@ export function juniorRouter({ getBankState, postBanco }) {
     } catch (e) { res.json({ success: true, ranking: [], cerrado: false }); }
   });
 
-  router.post('/puntos/canjear', async (req, res) => {
-    try {
-      const junior = await buscarJunior(req.body?.dip);
-      if (!junior) return res.status(404).json({ error: 'Perfil no encontrado' });
-      const rojos = req.body?.tipo === 'rojos';
-      const puntos = Math.max(0, parseInt(rojos ? req.body?.puntos_rojos : req.body?.puntos_verdes, 10) || 0);
-      if (puntos < 10 || puntos % 10 !== 0) return res.status(400).json({ error: 'Elige una cantidad de puntos de 10 en 10' });
-      const placetas = Math.floor(puntos / 10);
-      if (!placetas) return res.status(400).json({ error: 'Necesitas al menos 10 puntos para canjearlos' });
-      const filas = await historialPuntos(junior.id, 5000);
-      const etiquetaPuntos = rojos ? 'rojos' : 'verdes';
-      // Idempotencia: si el cliente reintenta un canje que ya se procesó (por
-      // ejemplo tras un timeout), no se descuentan los puntos dos veces ni se
-      // abonan las Placetas dos veces.
-      const requestId = String(req.body?.request_id || req.body?.canje_id || '').trim().slice(0, 120);
-      const marcaCanje = requestId ? `canje:${requestId}` : '';
-      if (marcaCanje) {
-        const previos = filas.filter(t => t.tipo === 'canje_puntos' && String(t.concepto || '').includes(marcaCanje));
-        if (previos.length) {
-          const yaUsados = previos.reduce((n, t) => n + Number(t.cantidad || 0), 0);
-          const disponiblesPrevios = (filas.filter(rojos ? esPuntoRojo : esPuntoVerde).reduce((n, t) => n + Number(t.cantidad || 0), 0) - (filas.filter(t => t.tipo === 'canje_puntos' && String(t.concepto || '').toLowerCase().includes(etiquetaPuntos)).reduce((n, t) => n + Number(t.cantidad || 0), 0)));
-          return res.json({ success: true, duplicado: true, placetas_obtenidas: placetas, puntos_canjeados: puntos, puntos_disponibles: Math.max(0, disponiblesPrevios), saldo_actual: Number(junior.placetas_saldo || 0), transaction_id: null });
-        }
-      }
-      const usados = filas.filter(t => t.tipo === 'canje_puntos' && String(t.concepto || '').toLowerCase().includes(etiquetaPuntos)).reduce((n, t) => n + Number(t.cantidad || 0), 0);
-      const disponibles = (filas.filter(rojos ? esPuntoRojo : esPuntoVerde).reduce((n, t) => n + Number(t.cantidad || 0), 0) - usados);
-      if (puntos > disponibles) return res.status(400).json({ error: 'No tienes suficientes puntos disponibles' });
-      const esDemo = junior.tutor_dip === TUTOR_DEMO || (junior.dip || '').includes('DEMO');
-      const cuentaId = esDemo ? null : await cuentaOperativaJunior(junior);
-      if (!cuentaId && !esDemo) return res.status(502).json({ error: 'No se pudo localizar la cuenta Child real en Banco' });
-      let banco = null;
-      let saldo = Number(junior.placetas_saldo || 0);
-      if (!esDemo) {
-        banco = await postBanco('transferir', { from: CAPITALIA, to: cuentaId, cantidad: placetas, iva: 0, concepto: `Canje de ${puntos} puntos — Placeta Junior`, juniorDip: junior.dip, tutorDip: junior.tutor_dip });
-        if (!banco?.success) return res.status(502).json({ error: banco?.error || 'El banco no confirmó el abono' });
-        const estadoDespues = await getBankState().catch(() => null);
-        saldo = Number(estadoDespues?.accounts?.find(a => a.id === cuentaId)?.balancePz ?? banco.toBalance ?? saldo);
-      } else {
-        saldo += placetas;
-      }
-      const guardado = await crearTransaccion({ junior_id: junior.id, tipo: 'canje_puntos', concepto: `Canje de ${puntos} puntos ${etiquetaPuntos}${marcaCanje ? ` · ${marcaCanje}` : ''}`, cantidad: puntos, saldo_resultante: saldo, ip: ipDe(req) });
-      if (!guardado.ok) return res.status(503).json({ success: false, banco_confirmado: true, error: 'El banco confirmó el abono, pero no se pudo registrar el canje. Contacta con soporte antes de repetirlo.' });
-      res.json({ success: true, placetas_obtenidas: placetas, puntos_canjeados: puntos,
-        puntos_disponibles: Math.max(0, disponibles - puntos), saldo_actual: saldo,
-        transaction_id: banco?.transactionId || null });
-    } catch (e) { res.status(502).json({ error: e.message }); }
-  });
-
-  router.get('/amigos', async (req, res) => {
-    try {
-      const dip = String(resolverDip(req)).toUpperCase();
-      if (!supabase || !dip) return res.json({ success: true, amigos: [] });
-      const { data, error } = await supabase.from('junior_amigos').select('*').or(`dip.eq.${dip},dip_amigo.eq.${dip}`).eq('estado', 'aceptada');
-      if (error) return res.json({ success: true, amigos: [] });
-      const otros = (data || []).map(a => String(a.dip).toUpperCase() === dip ? a.dip_amigo : a.dip).filter(Boolean);
-      const perfiles = await Promise.all(otros.map(d => buscarJunior(d)));
-      res.json({ success: true, amigos: perfiles.filter(Boolean).map(p => ({ dip: p.dip, nombre: `${p.nombre || ''} ${p.apellidos || ''}`.trim(), placetas: p.placetas_saldo || 0 })) });
-    } catch (e) { res.json({ success: true, amigos: [] }); }
-  });
+  // Retirada: convertía en Pz puntos declarados por el cliente, sin sesión.
+  router.post('/puntos/canjear', (_req, res) =>
+    res.status(410).json({ success: false, error: 'El canje de puntos ya no está disponible. Gana Placetas en la app de Placeta Junior.' }));
 
   router.post('/amigos/solicitar', async (req, res) => {
     try {
